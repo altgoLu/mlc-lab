@@ -9,6 +9,8 @@
 - 不修改 run.py / bridge.py / task.py。
 - 所有结果干净写入 report_data.txt（不含 C++ stderr Warning）。
 """
+import contextlib
+import io
 import json
 import os
 import sys
@@ -209,6 +211,19 @@ def dump_env(arch):
 
 def dump_section1_main(arch):
     log("\n==================== SECTION 1: MAIN BASE & TASK RESULTS (cases 0..4) ====================")
+    # 1A) 官方原版 run.experiment() 直接输出（100% 对齐评分口径，含轮换墙钟计时；也会如实体现原地修改现象）
+    log("\n--- 1A: OFFICIAL run.experiment() (cases 0..4, repeat=10, exact run.py pipeline) ---")
+    for c in range(5):
+        shape = run.SHAPES[c]
+        log(f"\n[official run.experiment] CASE {c} {shape}")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            run.experiment(task, shape, "gpu", arch, seed=2026, repeat=10)
+        for line in buf.getvalue().splitlines():
+            log(line)
+
+    # 1B) 公平对照：同样调用官方 run.compare()（轮换墙钟计时 + FP64 校验），唯一区别是分别 lower() 干净 mod
+    log("\n--- 1B: CLEAN-MOD FAIR COMPARISON via OFFICIAL run.compare() (cases 0..4, repeat=10) ---")
     sync = lambda: torch.cuda.synchronize(0)
     plain = task.Plain().eval().cuda()
     v0_pt = V0Radix2().eval().cuda()
@@ -220,35 +235,38 @@ def dump_section1_main(arch):
             xs = run.inputs(shape, 2026)
             xs_gpu = tuple(x.cuda() for x in xs)
             ref = run.reference(xs)
-            log(f"\n--- CASE {c} {shape} (B*N={shape[0]*shape[1]}) ---")
+            log(f"\n[clean-mod run.compare] CASE {c} {shape} (B*N={shape[0]*shape[1]})")
 
-            # PyTorch 3 版本
-            jobs_pt = {
-                "torch_plain": lambda: plain(*xs_gpu),
-                "torch_v0_radix2": lambda: v0_pt(*xs_gpu),
-                "torch_fast_radix16": lambda: fast_pt(*xs_gpu),
+            # PyTorch + task.Fast TVM（严格对齐 run.py 4 版本结构，仅避免 mod 被原地污染）
+            mb_fast = lower(task.Fast().eval(), xs)
+            mu_fast = schedule_graph(lower(task.Fast().eval(), xs), task.schedule, verbose=False)
+            jobs_fast = {
+                "torch_plain": (lambda: plain(*xs_gpu), sync),
+                "torch_fast": (lambda: fast_pt(*xs_gpu), sync),
+                "tvm_base": runner(build(mb_fast, arch), xs_gpu, gpu=True),
+                "tvm_user": runner(build(mu_fast, arch), xs_gpu, gpu=True),
             }
-            pt_base = None
-            for k, fn in jobs_pt.items():
-                err = run.errors(fn(), ref)
-                st = bench_gpu(fn, sync)
-                if k == "torch_plain":
-                    pt_base = st["gpu_median_us"]
-                sp = pt_base / st["gpu_median_us"]
-                log(json.dumps(dict(version=k, **err, speedup=round(sp, 4), **st)))
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                run.compare(jobs_fast, ref, repeat=10)
+            for line in buf.getvalue().splitlines():
+                log(line)
 
-            # TVM 干净 mod 对照：v0 & task.Fast(v8)
-            for tag, cls in [("tvm_v0", V0Radix2), ("tvm_fast", task.Fast)]:
-                m_base = lower(cls().eval(), xs)
-                m_user = schedule_graph(lower(cls().eval(), xs), task.schedule, verbose=False)
-                fn_b, tsync = runner(build(m_base, arch), xs_gpu, gpu=True)
-                fn_u, _ = runner(build(m_user, arch), xs_gpu, gpu=True)
-                eb, eu = run.errors(fn_b(), ref), run.errors(fn_u(), ref)
-                sb = bench_gpu(fn_b, tsync)
-                su = bench_gpu(fn_u, tsync)
-                sp = sb["gpu_median_us"] / su["gpu_median_us"]
-                log(json.dumps(dict(version=f"{tag}_base", fns=count_funcs(lower(cls().eval(), xs)), **eb, speedup=1.0, **sb)))
-                log(json.dumps(dict(version=f"{tag}_user", **eu, speedup=round(sp, 4), **su)))
+            # 补充 v0 (Radix-2) 干净 mod 对照（同样用官方 run.compare()）
+            mb_v0 = lower(V0Radix2().eval(), xs)
+            mu_v0 = schedule_graph(lower(V0Radix2().eval(), xs), task.schedule, verbose=False)
+            jobs_v0 = {
+                "torch_plain": (lambda: plain(*xs_gpu), sync),
+                "torch_v0": (lambda: v0_pt(*xs_gpu), sync),
+                "tvm_base": runner(build(mb_v0, arch), xs_gpu, gpu=True),
+                "tvm_user": runner(build(mu_v0, arch), xs_gpu, gpu=True),
+            }
+            log(f"[clean-mod v0 Radix-2] CASE {c} {shape}")
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                run.compare(jobs_v0, ref, repeat=10)
+            for line in buf2.getvalue().splitlines():
+                log(line)
 
 
 def dump_section2_runpy_repro(arch):
