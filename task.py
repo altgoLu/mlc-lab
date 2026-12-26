@@ -19,15 +19,7 @@ class Fast(torch.nn.Module):
         for k in range(l):
             step=1<<k
             t=y.reshape(b,n//(2*step),2,step)
-            t0=t[:,:,0:1,:]
-            t1=t[:,:,1:2,:]
-            w00=w[k:k+1,0:1,0:1].unsqueeze(-1)
-            w01=w[k:k+1,0:1,1:2].unsqueeze(-1)
-            w10=w[k:k+1,1:2,0:1].unsqueeze(-1)
-            w11=w[k:k+1,1:2,1:2].unsqueeze(-1)
-            o0=w00*t0+w01*t1
-            o1=w10*t0+w11*t1
-            y=torch.cat((o0,o1),dim=2).reshape(b,n)
+            y=torch.matmul(w[k],t).reshape(b,n)
         return y
 
 def schedule(name,sch,block,dims,axes):
